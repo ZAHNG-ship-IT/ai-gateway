@@ -1,47 +1,49 @@
-# AI Gateway
+# AI Gateway (`ai-gateway`)
 
-基于 Go + Redis + Ollama 构建的本地大模型推理网关，提供统一的 API 转发、流式响应透传、鉴权与后续限流/监控能力。
+基于 Go 标准库与 Redis 构建的高性能 **LLM 推理网关（AI Infra Serving Layer）**，专为大语言模型流式推理场景设计，支持 OpenAI 兼容协议、算力限流保护与 TTFT 首字延迟可观测性监控。
 
-## 架构概览
+## 核心架构
 
-Client (curl / App)
-    │  HTTP :8080 (Authorization: Bearer <API_KEY>)
-    ▼
-AI Gateway (Go)
-    ├── /health  ──▶ 健康检查（免鉴权）
-    └── /*       ──▶ apiKeyAuth 中间件 ──▶ ReverseProxy ──▶ Ollama (:11434 / qwen2.5:7b)
+    Client (curl / OpenAI SDK)
+        │  HTTP :8080 (Authorization: Bearer <API_KEY>)
+        ▼
+    AI Gateway (Go + Docker)
+        ├── /health              ──▶ 健康检查（免鉴权）
+        └── /api/* & /v1/*       ──▶ [1] API Key 鉴权 (防时序攻击 ConstantTimeCompare)
+                                 ──▶ [2] 算力限流 (Redis 固定窗口计数 -> 超限返回 429)
+                                 ──▶ [3] AI 可观测性 (自定义 ResponseWriter 统计 TTFT + slog JSON 日志)
+                                 ──▶ [4] 反向代理 (SSE 零缓冲流式透传，兼容 OpenAI /v1/chat/completions)
+                                         │
+                                         ▼
+                                 Ollama / vLLM Upstream (:11434)
 
-## 技术栈与环境
-
-- 开发环境：Windows 11 + WSL2 (Ubuntu 26.04)
-- GPU：NVIDIA GeForce RTX 4060 (8GB VRAM)
-- 后端语言：Go go1.26.x（纯标准库）
-- 本地模型：Ollama 0.40.26 + qwen2.5:7b
-- 缓存/限流（规划中）：Redis
+## 项目特性
+- **零缓冲 SSE 流式透传**：封装 `http.Flusher` 与 `httputil.ReverseProxy`，完整支持 OpenAI `/v1/chat/completions` 与 Ollama 原生流式输出。
+- **算力保护与限流**：基于 Redis 实现按 API Key 维度的请求配额控制，超限直接拦截返回 `429 Too Many Requests`，防止突发流量打爆后端 GPU 推理队列。
+- **AI 专属可观测性**：通过自定义 `ttftResponseWriter` 在首字节写出瞬间打点，精准采集 **TTFT（Time to First Token）** 与端到端总耗时，结合 Go `log/slog` 输出结构化 JSON 日志（自动对 API Key 脱敏）。
+- **工程化与容器化**：按 `config/`、`middleware/`、`proxy/` 模块化分层，支持环境变量配置与 Docker 多阶段构建一键部署。
 
 ## 快速启动
 
-    GATEWAY_API_KEY="sk-my-secret-2026" go run main.go
+### 方式一：本地运行
 
-## 接口测试
+    GATEWAY_API_KEY="sk-my-secret-2026" go run .
 
-健康检查（免鉴权）：
+### 方式二：Docker Compose 一键部署
 
-    curl [http://127.0.0.1:8080/health](http://127.0.0.1:8080/health)
+    docker compose up -d --build
 
-未带 Key 测试（预期返回 401）：
+## 调用示例（OpenAI 兼容接口）
 
-    curl -i [http://127.0.0.1:8080/api/generate](http://127.0.0.1:8080/api/generate) -d '{"model":"qwen2.5:7b","prompt":"hi","stream":false}'
-
-流式对话调用：
-
-    curl -N [http://127.0.0.1:8080/api/generate](http://127.0.0.1:8080/api/generate) \
+    curl -N http://127.0.0.1:8080/v1/chat/completions \
+      -H "Content-Type: application/json" \
       -H "Authorization: Bearer sk-my-secret-2026" \
-      -d '{"model":"qwen2.5:7b","prompt":"用一句话介绍 API 网关","stream":true}'
+      -d '{
+        "model": "qwen2.5:7b",
+        "messages": [{"role": "user", "content": "用一句话介绍 Go 语言在 AI Infra 中的优势"}],
+        "stream": true
+      }'
 
-## 项目进度
-
-- [x] Day 1：WSL2 环境搭建、Go / Redis / Ollama (qwen2.5:7b) 部署与验证
-- [x] Day 2：初始化 Go 模块，完成最小反向代理网关与流式响应转发
-- [x] 鉴权中间件：基于环境变量的 Authorization: Bearer <API_KEY> 校验
-- [ ] 下一步：接入 Redis 实现请求限流与监控
+## 相关文档
+- [性能压测报告](docs/benchmark.md)
+- [开发排错记录](docs/troubleshooting.md)
