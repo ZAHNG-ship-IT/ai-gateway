@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -15,7 +15,52 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// 1. 鉴权中间件：校验 Authorization: Bearer <API_KEY>
+// ttftResponseWriter 包装标准 ResponseWriter，用于捕获状态码和首字延迟（TTFT）
+type ttftResponseWriter struct {
+	http.ResponseWriter
+	statusCode  int
+	startTime   time.Time
+	firstByteAt time.Time
+	wroteHeader bool
+}
+
+func (w *ttftResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.statusCode = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *ttftResponseWriter) Write(b []byte) (int, error) {
+	// 第一次写入有效数据时打点，记录首字到达时间
+	if w.firstByteAt.IsZero() && len(b) > 0 {
+		w.firstByteAt = time.Now()
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// 实现 http.Flusher 接口，确保 ReverseProxy 的 SSE 流式输出不被缓冲
+func (w *ttftResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// 兼容 Go 1.20+ 的 ResponseController
+func (w *ttftResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// maskKey 对 API Key 脱敏，避免日志泄露明文密钥
+func maskKey(key string) string {
+	if len(key) <= 8 {
+		return "***"
+	}
+	return key[:4] + "..." + key[len(key)-4:]
+}
+
+// 1. 鉴权中间件
 func apiKeyAuth(expectedKey string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
@@ -23,7 +68,7 @@ func apiKeyAuth(expectedKey string, next http.HandlerFunc) http.HandlerFunc {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"missing or invalid Authorization header"}`))
-			log.Printf("REJECT %s %s -> 401 (缺少或格式错误的 Authorization 头)", r.Method, r.URL.Path)
+			slog.Warn("request rejected", "reason", "missing_auth_header", "method", r.Method, "path", r.URL.Path, "status", 401)
 			return
 		}
 
@@ -32,7 +77,7 @@ func apiKeyAuth(expectedKey string, next http.HandlerFunc) http.HandlerFunc {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"invalid API key"}`))
-			log.Printf("REJECT %s %s -> 401 (API Key 错误)", r.Method, r.URL.Path)
+			slog.Warn("request rejected", "reason", "invalid_api_key", "method", r.Method, "path", r.URL.Path, "status", 401)
 			return
 		}
 
@@ -40,33 +85,30 @@ func apiKeyAuth(expectedKey string, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// 2. 限流中间件：基于 Redis 固定窗口计数（每个 Key 每分钟最多 limit 次）
+// 2. Redis 限流中间件
 func rateLimit(rdb *redis.Client, limit int64, window time.Duration, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		apiKey := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		redisKey := fmt.Sprintf("rate_limit:%s", apiKey)
 
 		ctx := r.Context()
-		// 计数 +1
 		count, err := rdb.Incr(ctx, redisKey).Result()
 		if err != nil {
-			log.Printf("Redis 限流异常: %v", err)
+			slog.Error("redis rate limit error", "err", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"internal rate limiter error"}`))
 			return
 		}
 
-		// 如果是窗口内的第 1 次请求，设置过期时间（例如 1 分钟后自动清零）
 		if count == 1 {
 			rdb.Expire(ctx, redisKey, window)
 		}
 
-		// 超过阈值直接拦截，返回 429
 		if count > limit {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte(`{"error":"rate limit exceeded, try again later"}`))
-			log.Printf("LIMIT  %s %s -> 429 (当前窗口第 %d 次，超过上限 %d)", r.Method, r.URL.Path, count, limit)
+			slog.Warn("rate limit exceeded", "api_key", maskKey(apiKey), "count", count, "limit", limit, "status", 429)
 			return
 		}
 
@@ -74,46 +116,80 @@ func rateLimit(rdb *redis.Client, limit int64, window time.Duration, next http.H
 	}
 }
 
+// 3. 可观测性中间件：记录 TTFT、总耗时、状态码与脱敏 Key
+func observability(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		tw := &ttftResponseWriter{
+			ResponseWriter: w,
+			statusCode:     http.StatusOK,
+			startTime:      start,
+		}
+
+		next(tw, r)
+
+		totalMs := time.Since(start).Milliseconds()
+		var ttftMs int64 = -1
+		if !tw.firstByteAt.IsZero() {
+			ttftMs = tw.firstByteAt.Sub(start).Milliseconds()
+		}
+
+		apiKey := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		slog.Info("proxy request completed",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", tw.statusCode,
+			"api_key", maskKey(apiKey),
+			"ttft_ms", ttftMs,
+			"total_ms", totalMs,
+		)
+	}
+}
+
 func main() {
+	// 初始化结构化 JSON 日志
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+
 	apiKey := os.Getenv("GATEWAY_API_KEY")
 	if apiKey == "" {
 		apiKey = "sk-my-local-key"
 	}
 
-	// 初始化 Redis 客户端并测试连通性
 	rdb := redis.NewClient(&redis.Options{
 		Addr: "127.0.0.1:6379",
 	})
 	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		log.Fatalf("连接 Redis 失败，请先启动 redis-server: %v", err)
+		slog.Error("failed to connect redis", "err", err)
+		os.Exit(1)
 	}
-	log.Println("Redis 连接成功 (127.0.0.1:6379)")
+	slog.Info("redis connected", "addr", "127.0.0.1:6379")
 
 	targetURL, err := url.Parse("http://127.0.0.1:11434")
 	if err != nil {
-		log.Fatalf("解析 Ollama 地址失败: %v", err)
+		slog.Error("invalid ollama url", "err", err)
+		os.Exit(1)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(targetURL)
 
-	// 健康检查（免鉴权、免限流）
+	// 健康检查
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok","service":"ai-gateway"}`))
 	})
 
-	// 代理入口：先鉴权 -> 再限流（每分钟最多 5 次） -> 最后转发给 Ollama
+	// 代理入口：鉴权 -> 限流 -> 可观测性(TTFT) -> 反向代理
 	proxyHandler := func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
 		r.Host = targetURL.Host
 		proxy.ServeHTTP(w, r)
-		log.Printf("ALLOW  %s %s -> %s (耗时: %v)", r.Method, r.URL.Path, targetURL.Host, time.Since(start))
 	}
-	http.HandleFunc("/", apiKeyAuth(apiKey, rateLimit(rdb, 5, time.Minute, proxyHandler)))
+	http.HandleFunc("/", apiKeyAuth(apiKey, rateLimit(rdb, 5, time.Minute, observability(proxyHandler))))
 
 	addr := ":8080"
-	log.Printf("AI Gateway 启动成功，监听 %s，后端代理 -> %s", addr, targetURL.String())
+	slog.Info("ai-gateway started", "listen", addr, "upstream", targetURL.String())
 	if err := http.ListenAndServe(addr, nil); err != nil {
-		log.Fatalf("网关启动失败: %v", err)
+		slog.Error("gateway failed to start", "err", err)
+		os.Exit(1)
 	}
 }
